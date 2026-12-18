@@ -227,3 +227,84 @@ class RevenueFallbackTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Goal2027Test(unittest.TestCase):
+    """The 2027 goal block (1,000 USD/day combined AZTC + FuzzHost) added when the feed is served."""
+
+    REV = {
+        "today_cents": 28034, "mtd_cents": 499765, "trailing_30d_cents": 1001736,
+        "ytd_cents": 9702353, "all_time_cents": 29341544, "mrr_cents": 499765, "mrr_label": "MTD",
+        "updated_epoch": 1797627444,
+        "accounts": {
+            "FuzzHost (WHMCS)": {"trailing_30d_cents": 951670, "mtd_cents": 477178},
+            "AZTC (Invoice Ninja)": {"trailing_30d_cents": 50066, "mtd_cents": 22587},
+        },
+    }
+
+    def test_live_numbers_match_the_revenue_report(self):
+        g = feed.goal_2027(self.REV, phoenix(2026, 12, 18, 14))
+        self.assertEqual(g["target_per_day_cents"], 100_000)
+        self.assertEqual(g["checkpoint_per_day_cents"], 50_000)
+        self.assertEqual(g["per_day_cents"], 33391)          # 10,017.36 / 30 = 333.91
+        self.assertEqual(g["progress_pct"], 33.4)
+        self.assertEqual(g["mtd_days"], 18)
+        self.assertEqual(g["mtd_per_day_cents"], 27765)      # 4,997.65 / 18 = 277.65
+        self.assertEqual(g["accounts"], {"fuzzhost_per_day_cents": 31722, "aztc_per_day_cents": 1669})
+
+    def test_mtd_day_count_uses_phoenix_date(self):
+        # 2027-01-01 00:30 Phoenix is already Jan 1 in UTC-7 but 07:30 UTC; day count must be 1.
+        g = feed.goal_2027(dict(self.REV, mtd_cents=123456), phoenix(2027, 1, 1, 0, 30))
+        self.assertEqual(g["mtd_days"], 1)
+        self.assertEqual(g["mtd_per_day_cents"], 123456)
+
+    def test_missing_accounts_still_gives_combined_goal(self):
+        rev = {k: v for k, v in self.REV.items() if k != "accounts"}
+        g = feed.goal_2027(rev, phoenix(2026, 12, 18))
+        self.assertEqual(g["per_day_cents"], 33391)
+        self.assertEqual(g["accounts"], {})
+
+    def test_only_one_account_present(self):
+        rev = dict(self.REV, accounts={"FuzzHost (WHMCS)": {"trailing_30d_cents": 951670}})
+        self.assertEqual(feed.goal_2027(rev)["accounts"], {"fuzzhost_per_day_cents": 31722})
+
+    def test_no_30_day_total_means_no_goal(self):
+        self.assertIsNone(feed.goal_2027({"today_cents": 5}))
+        self.assertIsNone(feed.goal_2027(None))
+        self.assertIsNone(feed.goal_2027({"trailing_30d_cents": "n/a"}))
+        rev = {"today_cents": 5}
+        self.assertIs(feed.revenue_with_goal(rev), rev)
+        self.assertIsNone(feed.revenue_with_goal(None))
+
+    def test_bad_values_never_raise(self):
+        rev = dict(self.REV, mtd_cents="x", accounts="broken")
+        out = feed.revenue_with_goal(rev, phoenix(2026, 12, 18))
+        self.assertEqual(out["goal_2027"]["accounts"], {})
+        self.assertNotIn("mtd_per_day_cents", out["goal_2027"])
+        orig = feed.goal_2027
+
+        def boom(*a, **k):
+            raise RuntimeError("boom")
+        feed.goal_2027 = boom
+        try:
+            self.assertIs(feed.revenue_with_goal(self.REV), self.REV)
+        finally:
+            feed.goal_2027 = orig
+
+    def test_negative_average_shows_zero_progress(self):
+        g = feed.goal_2027(dict(self.REV, trailing_30d_cents=-3000))
+        self.assertEqual(g["progress_pct"], 0.0)
+
+    def test_served_feed_carries_goal_and_keeps_existing_fields(self):
+        path = os.path.join(feed.DATA, "revenue_push.json")
+        with open(path, "w") as fh:
+            json.dump({"revenue": self.REV, "new_payments": [], "_received_epoch": int(feed.now()),
+                       "_source": "umbrel"}, fh)
+        try:
+            out = feed.build_feed()["revenue"]
+        finally:
+            os.remove(path)
+        self.assertEqual(out["goal_2027"]["target_per_day_cents"], 100_000)
+        for k, v in self.REV.items():
+            self.assertEqual(out[k], v)
+        self.assertNotIn("goal_2027", self.REV)

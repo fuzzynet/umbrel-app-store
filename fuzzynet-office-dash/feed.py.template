@@ -1029,6 +1029,8 @@ WHMCS_STOP_RE = re.compile(r"authenticat|credential|invalid ip|ip address|not al
 GATEWAY_LABEL = {"stripe": "Card", "paypal_ppcpv": "PayPal", "paypal": "PayPal", "banktransfer": "Bank transfer",
                  "btcpay": "Bitcoin"}
 REV_STATUS = {"whmcs": None, "invoiceninja": None, "last_publish_epoch": None}
+# An address rejection (e.g. during a Tailscale update) is not a bad login: retry every 15 min instead of stopping.
+WHMCS_IP_RE = re.compile(r"invalid ip|ip address", re.I)
 
 
 def _rev_load(name, default):
@@ -1266,6 +1268,10 @@ def revenue_loop():
             last_quick = t
         disabled = _rev_load("whmcs-disabled.json", None)
         cur_creds = hashlib.sha256(("%s:%s" % (cfg("WHMCS_IDENTIFIER"), cfg("WHMCS_SECRET"))).encode()).hexdigest()
+        if disabled and WHMCS_IP_RE.search(str(disabled.get("reason") or "")):
+            os.remove(os.path.join(DATA, "whmcs-disabled.json"))  # address rejections retry on their own
+            log("WHMCS re-enabled: earlier stop was an address rejection, which now retries")
+            disabled, next_whmcs = None, 0
         if disabled and disabled.get("creds") != cur_creds:
             os.remove(os.path.join(DATA, "whmcs-disabled.json"))  # re-provisioned: allow one fresh try
             log("WHMCS re-enabled after new credentials were provisioned")
@@ -1280,7 +1286,10 @@ def revenue_loop():
                 next_whmcs = t + REV_WHMCS_EVERY
             except WhmcsError as e:
                 msg = str(e)
-                if WHMCS_STOP_RE.search(msg) or "not sent" in msg:
+                if WHMCS_IP_RE.search(msg):
+                    log("whmcs rejected the source address, retry in 15 min: %s" % msg[:120])
+                    next_whmcs = t + 900
+                elif WHMCS_STOP_RE.search(msg) or "not sent" in msg:
                     disabled = {"at": int(t), "reason": msg[:120], "creds": cur_creds}
                     atomic_write(os.path.join(DATA, "whmcs-disabled.json"), disabled, mode=0o600)
                     log("WHMCS polling STOPPED (re-provision credentials to retry): %s" % msg[:120])
@@ -1342,8 +1351,74 @@ def revenue_view(t=None):
     return None, [], None
 
 
+# ---------------------------------------------------------------- 2027 revenue goal
+# James set the 2027 goal on 2026-12-18: 1,000 USD/day combined AZTC + FuzzHost revenue
+# (30,000 USD/month, 365,000 USD/year). The first checkpoint is 500 USD/day.
+# Progress is the trailing 30-day average per day (same window as the earlier revenue report),
+# with the month-to-date average per day alongside. Amounts are the feed's own revenue totals
+# (payments minus refunds, before processing fees). Computed when the feed is served, so it
+# works for revenue fetched here and for pushed revenue alike, and never touches polling.
+GOAL_2027_PER_DAY_CENTS = 100_000
+GOAL_2027_CHECKPOINT_PER_DAY_CENTS = 50_000
+
+
+def _goal_int(v):
+    if isinstance(v, bool) or v is None:
+        return None
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def goal_2027(revenue, t=None):
+    """The 2027 goal block for the TV, or None when the revenue has no 30-day total."""
+    if not isinstance(revenue, dict):
+        return None
+    t30 = _goal_int(revenue.get("trailing_30d_cents"))
+    if t30 is None:
+        return None
+    t = now() if t is None else t
+    day = dt.datetime.fromtimestamp(t, TZ).day
+    per_day = int(round(t30 / 30.0))
+    target = GOAL_2027_PER_DAY_CENTS
+    g = {"year": 2027, "target_per_day_cents": target,
+         "checkpoint_per_day_cents": GOAL_2027_CHECKPOINT_PER_DAY_CENTS,
+         "per_day_cents": per_day, "window_days": 30,
+         "progress_pct": round(max(per_day, 0) * 100.0 / target, 1),
+         "accounts": {}}
+    mtd = _goal_int(revenue.get("mtd_cents"))
+    if mtd is not None:
+        g["mtd_days"] = day
+        g["mtd_per_day_cents"] = int(round(mtd / float(day)))
+    accounts = revenue.get("accounts")
+    if isinstance(accounts, dict):
+        for key, name in (("FuzzHost (WHMCS)", "fuzzhost"), ("AZTC (Invoice Ninja)", "aztc")):
+            a = accounts.get(key)
+            v = _goal_int(a.get("trailing_30d_cents")) if isinstance(a, dict) else None
+            if v is not None:
+                g["accounts"][name + "_per_day_cents"] = int(round(v / 30.0))
+    return g
+
+
+def revenue_with_goal(revenue, t=None):
+    """A copy of the served revenue with goal_2027 added. Any problem leaves the revenue as is."""
+    if not isinstance(revenue, dict):
+        return revenue
+    try:
+        g = goal_2027(revenue, t)
+    except Exception:
+        return revenue
+    if g is None:
+        return revenue
+    out = dict(revenue)
+    out["goal_2027"] = g
+    return out
+
+
 def build_feed():
     revenue, pays, _src = revenue_view()
+    revenue = revenue_with_goal(revenue)
     with LOCK:
         photos = [{"url": "/photos/" + p["file"], "caption": p["caption"], "credit": p["credit"]}
                   for p in STATE["photos"]]
